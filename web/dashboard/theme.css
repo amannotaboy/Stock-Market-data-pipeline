@@ -1,0 +1,27 @@
+/* Market Atlas: UI UX Pro Max financial app-shell adaptation. Offline fonts. */
+:root { --atlas-bg:#020617; --atlas-card:#0e1223; --atlas-text:#f8fafc; --atlas-muted:#94a3b8; --atlas-border:#334155; --atlas-accent:#4ade80; }
+.stApp { background:var(--atlas-bg); color:var(--atlas-text); font-family:'Segoe UI',Arial,sans-serif; }
+header[data-testid="stHeader"] { background:var(--atlas-bg); }
+[data-testid="stSidebar"] { background:#0f172a; border-right:1px solid var(--atlas-border); }
+[data-testid="stSidebar"] [role="radiogroup"] label { padding:10px 12px; min-height:44px; border-radius:8px; cursor:pointer; transition:background 160ms ease; }
+[data-testid="stSidebar"] [role="radiogroup"] label:hover { background:#1e293b; }
+[data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked) { background:#1e293b; box-shadow:inset 3px 0 var(--atlas-accent); }
+[data-testid="stWidgetLabel"] p, [data-testid="stMetricLabel"] p { color:#cbd5e1; }
+[data-testid="stCaptionContainer"], [data-testid="stCaptionContainer"] p { color:var(--atlas-muted); }
+.block-container { padding:2rem 2.2rem 3rem; max-width:1560px; }
+.brand { display:flex; align-items:center; gap:12px; font-size:18px; font-weight:750; letter-spacing:.03em; padding:12px 0; }
+.brand-mark { display:grid; place-items:center; width:36px; height:36px; background:var(--atlas-accent); border-radius:9px; color:#052e16; font-weight:900; }
+.hero { position:relative; padding:8px 0 20px; border-bottom:1px solid var(--atlas-border); margin-bottom:12px; }
+.hero h1 { font-size:clamp(28px,3vw,40px); line-height:1.2; letter-spacing:-.04em; margin:8px 0; padding:0; }
+h2 { font-size:22px!important; letter-spacing:-.025em; padding-top:12px!important; }
+.eyebrow { font-size:11px; letter-spacing:.18em; color:#94a3b8; font-weight:650; }
+.muted { font-size:16px; line-height:1.6; color:#cbd5e1; margin:8px 0; }
+.snapshot-badge { display:inline-block; border:1px solid #334155; border-radius:6px; padding:6px 10px; color:#cbd5e1; background:#0f172a; font-size:12px; letter-spacing:.04em; }
+[data-testid="stMetric"] { background:var(--atlas-card); border:1px solid var(--atlas-border); border-radius:12px; padding:18px; min-height:132px; }
+[data-testid="stMetricValue"] { color:var(--atlas-text); font-variant-numeric:tabular-nums; font-family:Consolas,'Courier New',monospace; }
+[data-testid="stPlotlyChart"] { border:1px solid #263247; border-radius:12px; overflow:hidden; }
+button, [role="tab"] { min-height:44px; cursor:pointer; }
+button:focus-visible, input:focus-visible, [tabindex]:focus-visible { outline:3px solid #f8fafc!important; outline-offset:3px!important; }
+[data-testid="stTabs"] [role="tab"][aria-selected="true"] { color:var(--atlas-accent); }
+@media(max-width:768px) { .block-container { padding:1.25rem 1rem 2rem; } .hero { padding-top:10px; } [data-testid="stMetric"] { min-height:112px; padding:14px; } h2 { font-size:20px!important; } }
+@media(prefers-reduced-motion:reduce) { *, *::before, *::after { animation:none!important; transition:none!important; scroll-behavior:auto!important; } }

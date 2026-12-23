@@ -52,42 +52,64 @@ def _signature(secret: str, method: str, path: str, date_value: str, nonce: str)
 def _request_json(path: str, params: dict | None = None) -> dict | list:
     api_key = _required_env("DNSE_API_KEY")
     api_secret = _required_env("DNSE_API_SECRET")
-    nonce = uuid4().hex
-    date_value = datetime.now(timezone.utc).strftime("%a, %d %b %Y %H:%M:%S %z")
-    date_header, canonical_header, encoded_signature = _signature(
-        api_secret, "GET", path, date_value, nonce
-    )
     url = f"{BASE_URL}{path}"
     if params:
         url += f"?{parse.urlencode(params)}"
 
-    signature_header = (
-        f'Signature keyId="{api_key}",algorithm="hmac-sha256",'
-        f'headers="(request-target) {canonical_header}",'
-        f'signature="{encoded_signature}",nonce="{nonce}"'
-    )
-    headers = {
-        "X-Api-Key": api_key,
-        "X-Signature": signature_header,
-        date_header: date_value,
-        "version": os.getenv("DNSE_API_VERSION", DEFAULT_API_VERSION),
-        "Accept": "application/json",
-    }
-    req = request.Request(url, headers=headers, method="GET")
-    try:
-        with request.urlopen(req, timeout=30) as response:
-            body = response.read().decode("utf-8")
-            if response.status < 200 or response.status >= 300:
-                raise RuntimeError(f"DNSE returned HTTP {response.status}: {body}")
-            try:
-                return json.loads(body)
-            except json.JSONDecodeError as exc:
-                raise RuntimeError("DNSE response is not valid JSON") from exc
-    except error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"DNSE returned HTTP {exc.code}: {body}") from exc
-    except error.URLError as exc:
-        raise RuntimeError(f"Could not connect to DNSE: {exc.reason}") from exc
+    for attempt in range(3):
+        # The signed request includes a nonce and timestamp, so create a fresh
+        # signature on each retry instead of replaying an expired signature.
+        nonce = uuid4().hex
+        date_value = datetime.now(timezone.utc).strftime("%a, %d %b %Y %H:%M:%S %z")
+        date_header, canonical_header, encoded_signature = _signature(
+            api_secret, "GET", path, date_value, nonce
+        )
+        signature_header = (
+            f'Signature keyId="{api_key}",algorithm="hmac-sha256",'
+            f'headers="(request-target) {canonical_header}",'
+            f'signature="{encoded_signature}",nonce="{nonce}"'
+        )
+        headers = {
+            "X-Api-Key": api_key,
+            "X-Signature": signature_header,
+            date_header: date_value,
+            "version": os.getenv("DNSE_API_VERSION", DEFAULT_API_VERSION),
+            "Accept": "application/json",
+        }
+        req = request.Request(url, headers=headers, method="GET")
+        try:
+            with request.urlopen(req, timeout=30) as response:
+                body = response.read().decode("utf-8")
+                if response.status < 200 or response.status >= 300:
+                    raise RuntimeError(f"DNSE returned HTTP {response.status}: {body}")
+                try:
+                    return json.loads(body)
+                except json.JSONDecodeError as exc:
+                    raise RuntimeError("DNSE response is not valid JSON") from exc
+        except error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="replace")
+            if exc.code in {500, 502, 503, 504} and attempt < 2:
+                time_module.sleep(2 ** attempt)
+                continue
+            raise RuntimeError(f"DNSE returned HTTP {exc.code}: {body}") from exc
+        except error.URLError as exc:
+            if attempt < 2:
+                time_module.sleep(2 ** attempt)
+                continue
+            raise RuntimeError(f"Could not connect to DNSE: {exc.reason}") from exc
+
+
+def _already_collected(conn, run_id: str, symbol: str, resolution: str,
+                       start_date: date, end_date: date) -> bool:
+    with conn.cursor() as cur:
+        cur.execute(
+            """SELECT 1 FROM crawl_runs
+                 WHERE dag_run_id=%s AND symbol=%s AND resolution=%s
+                   AND from_date=%s AND to_date=%s AND status='success'
+                   AND raw_uri IS NOT NULL""",
+            (run_id, symbol, resolution, start_date, end_date),
+        )
+        return cur.fetchone() is not None
 
 
 def _request_ohlc(
@@ -123,7 +145,7 @@ def _request_instruments(symbols: list[str]) -> dict | list:
 
 
 def _request_instrument_page(page: int, limit: int) -> dict | list:
-    
+
     return _request_json(
         INSTRUMENTS_PATH,
         {
@@ -138,7 +160,7 @@ def _request_instrument_page(page: int, limit: int) -> dict | list:
 
 
 def _extract_instrument_rows(payload: dict | list) -> list[dict]:
-    
+
     if isinstance(payload, list):
         return [item for item in payload if isinstance(item, dict)]
     if not isinstance(payload, dict):
@@ -210,6 +232,8 @@ def _response_record_count(payload: dict | list) -> int:
     if isinstance(payload, list):
         return len(payload)
     if isinstance(payload, dict):
+        if isinstance(payload.get("data"), dict) and isinstance(payload["data"].get("t"), list):
+            return len(payload["data"]["t"])
         for key in ("t", "data", "instruments", "items", "results", "content"):
             value = payload.get(key)
             if isinstance(value, list):
@@ -217,8 +241,21 @@ def _response_record_count(payload: dict | list) -> int:
     return 0
 
 
+def _ohlcv_fields(payload: dict | list) -> dict[str, list]:
+    """Expose normalized OHLCV arrays at the envelope root for downstream readers."""
+    source = payload
+    if isinstance(source, dict) and not any(key in source for key in ("t", "o", "h", "l", "c", "v")):
+        nested = source.get("data")
+        if isinstance(nested, dict):
+            source = nested
+    return {
+        key: source.get(key) if isinstance(source, dict) and isinstance(source.get(key), list) else []
+        for key in ("t", "o", "h", "l", "c", "v")
+    }
+
+
 def _date_window(conf: dict) -> tuple[date, date]:
-   
+
     today = datetime.now(LOCAL_TZ).date()
     start_text = conf.get("from_date")
     end_text = conf.get("to_date")
@@ -246,10 +283,27 @@ def _safe_component(value: str) -> str:
 
 
 def _raw_relative_path(
-    symbol: str, resolution: str, run_id: str, ingest_date: date, entity: str = "ohlc"
+    symbol: str,
+    resolution: str,
+    run_id: str,
+    ingest_date: date,
+    entity: str = "ohlc",
+    *,
+    backfill: bool = False,
+    data_window: tuple[date, date] | None = None,
 ) -> str:
+    prefix = "/backfill" if backfill else ""
+    if backfill and data_window and entity.startswith("ohlc"):
+        start_date, end_date = data_window
+        partition = (
+            f"data_date={start_date.isoformat()}"
+            if start_date == end_date
+            else f"data_range={start_date.isoformat()}_{end_date.isoformat()}"
+        )
+    else:
+        partition = f"ingest_date={ingest_date.isoformat()}"
     return (
-        f"/source=dnse/entity={_safe_component(entity)}/ingest_date={ingest_date.isoformat()}"
+        f"{prefix}/source=dnse/entity={_safe_component(entity)}/{partition}"
         f"/symbol={_safe_component(symbol)}/resolution={_safe_component(resolution)}"
         f"/{_safe_component(run_id)}.json"
     )
@@ -265,43 +319,6 @@ def _write_raw_local(payload: dict, relative_path: str) -> str:
     return str(path)
 
 
-def _write_raw_hdfs(payload: dict, relative_path: str) -> str:
-    webhdfs_url = _required_env("HDFS_WEBHDFS_URL").rstrip("/")
-    hdfs_root = os.getenv("HDFS_RAW_ROOT", "/raw").rstrip("/")
-    hdfs_path = f"{hdfs_root}{relative_path}"
-    encoded_path = parse.quote(hdfs_path, safe="/=@._-")
-    url = f"{webhdfs_url}/webhdfs/v1{encoded_path}"
-    directory_path = hdfs_path.rsplit("/", 1)[0]
-    encoded_directory = parse.quote(directory_path, safe="/=@._-")
-    directory_url = f"{webhdfs_url}/webhdfs/v1{encoded_directory}"
-    username = os.getenv("HDFS_USER", "airflow")
-
-    try:
-        mkdir_response = requests.put(
-            directory_url,
-            params={"op": "MKDIRS", "user.name": username},
-            timeout=30,
-        )
-        mkdir_response.raise_for_status()
-
-        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        write_response = requests.put(
-            url,
-            params={"op": "CREATE", "overwrite": "true", "user.name": username},
-            data=body,
-            headers={"Content-Type": "application/json"},
-            timeout=60,
-            allow_redirects=True,
-        )
-        write_response.raise_for_status()
-    except requests.RequestException as exc:
-        detail = exc.response.text[:1000] if exc.response is not None else str(exc)
-        raise RuntimeError(f"Could not write Raw file to HDFS: {detail}") from exc
-
-    namenode_rpc = os.getenv("HDFS_NAMENODE_RPC", "hdfs://namenode:9000").rstrip("/")
-    return f"{namenode_rpc}{hdfs_path}"
-
-
 def _write_raw(
     payload: dict | list,
     symbol: str,
@@ -309,16 +326,20 @@ def _write_raw(
     run_id: str,
     ingest_date: date,
     entity: str = "ohlc",
+    *,
+    backfill: bool = False,
+    data_window: tuple[date, date] | None = None,
 ):
-    relative_path = _raw_relative_path(symbol, resolution, run_id, ingest_date, entity)
+    relative_path = _raw_relative_path(
+        symbol, resolution, run_id, ingest_date, entity,
+        backfill=backfill, data_window=data_window,
+    )
     storage = os.getenv("RAW_STORAGE", "local").strip().lower()
     if storage == "minio":
         return _write_raw_minio(payload, relative_path)
-    if storage == "hdfs":
-        return _write_raw_hdfs(payload, relative_path)
     if storage == "local":
         return _write_raw_local(payload, relative_path)
-    raise ValueError(f"Unsupported RAW_STORAGE={storage!r}; use 'local' or 'hdfs'")
+    raise ValueError(f"Unsupported RAW_STORAGE={storage!r}; use 'local' or 'minio'")
 
 
 def _record_start(conn, run_id: str, symbol: str, resolution: str, start_date: date, end_date: date, attempt: int):
@@ -354,7 +375,7 @@ def _record_finish(conn, run_id: str, symbol: str, resolution: str, start_date: 
 
 
 def run_collection(**context):
-    
+
     database_url = _required_env("STOCK_STATE_DATABASE_URL")
     conf = (context.get("dag_run").conf or {}) if context.get("dag_run") else {}
     run_id = context.get("run_id") or "manual-" + uuid4().hex
@@ -510,7 +531,7 @@ def run_collection(**context):
 
 
 def run_market_universe_daily(**context):
-    
+
     database_url = _required_env("STOCK_STATE_DATABASE_URL")
     conf = (context.get("dag_run").conf or {}) if context.get("dag_run") else {}
     run_id = context.get("run_id") or "manual-" + uuid4().hex
@@ -519,9 +540,20 @@ def run_market_universe_daily(**context):
     date_conf = dict(conf)
     if not date_conf.get("from_date") and not date_conf.get("to_date"):
         lookback_days = max(int(os.getenv("DNSE_MARKET_LOOKBACK_DAYS", "1")), 1)
-        date_conf["from_date"] = (today - timedelta(days=lookback_days - 1)).isoformat()
-        date_conf["to_date"] = today.isoformat()
+        # Pin a scheduled run to its intended data interval. A delayed or
+        # retried task must not write yesterday's run under today's dates.
+        interval_end = context.get("data_interval_end")
+        if interval_end is None:
+            run_date = today
+        elif hasattr(interval_end, "in_timezone"):
+            run_date = interval_end.in_timezone(LOCAL_TZ).date()
+        else:
+            run_date = interval_end.astimezone(LOCAL_TZ).date()
+        date_conf["from_date"] = (run_date - timedelta(days=lookback_days - 1)).isoformat()
+        date_conf["to_date"] = run_date.isoformat()
     start_date, end_date = _date_window(date_conf)
+    backfill = bool(conf.get("backfill"))
+    data_window = (start_date, end_date)
     start_ts = _to_epoch_seconds(start_date)
     end_ts = _to_epoch_seconds(end_date + timedelta(days=1))
     ingest_date = today
@@ -597,7 +629,8 @@ def run_market_universe_daily(**context):
                 }
                 uri = _write_raw(
                     envelope, f"PAGE-{page_number:04d}", "snapshot", run_id,
-                    ingest_date, "instrument_master"
+                    ingest_date, "instrument_master", backfill=backfill,
+                    data_window=data_window,
                 )
                 _record_finish(
                     conn, run_id, status_key, "snapshot", ingest_date, ingest_date,
@@ -639,6 +672,9 @@ def run_market_universe_daily(**context):
             )
 
             for symbol in symbols:
+                if _already_collected(conn, run_id, symbol, resolution, start_date, end_date):
+                    print(f"Already collected {symbol} for this run/window; skipping")
+                    continue
                 _record_start(conn, run_id, symbol, resolution, start_date, end_date, attempt)
                 try:
                     response_data = _request_ohlc(symbol, resolution, start_ts, end_ts, "STOCK")
@@ -656,8 +692,12 @@ def run_market_universe_daily(**context):
                         "fetched_at_utc": datetime.now(timezone.utc).isoformat(),
                         "dag_run_id": run_id,
                         "response": response_data,
+                        **_ohlcv_fields(response_data),
                     }
-                    uri = _write_raw(envelope, symbol, resolution, run_id, ingest_date, ohlc_entity)
+                    uri = _write_raw(
+                        envelope, symbol, resolution, run_id, ingest_date, ohlc_entity,
+                        backfill=backfill, data_window=data_window,
+                    )
                     count = _response_record_count(response_data)
                     _record_finish(
                         conn, run_id, symbol, resolution, start_date, end_date,
@@ -675,6 +715,9 @@ def run_market_universe_daily(**context):
 
             for index_symbol in index_symbols:
                 status_key = f"INDEX:{index_symbol}"
+                if _already_collected(conn, run_id, status_key, resolution, start_date, end_date):
+                    print(f"Already collected {status_key} for this run/window; skipping")
+                    continue
                 _record_start(conn, run_id, status_key, resolution, start_date, end_date, attempt)
                 try:
                     response_data = _request_ohlc(index_symbol, resolution, start_ts, end_ts, "INDEX")
@@ -691,10 +734,12 @@ def run_market_universe_daily(**context):
                         "fetched_at_utc": datetime.now(timezone.utc).isoformat(),
                         "dag_run_id": run_id,
                         "response": response_data,
+                        **_ohlcv_fields(response_data),
                     }
                     uri = _write_raw(
                         envelope, index_symbol, resolution, run_id, ingest_date,
-                        "ohlc_index_minute" if resolution == "1" else "ohlc_index_daily"
+                        "ohlc_index_minute" if resolution == "1" else "ohlc_index_daily",
+                        backfill=backfill, data_window=data_window,
                     )
                     _record_finish(
                         conn, run_id, status_key, resolution, start_date, end_date,

@@ -1,0 +1,81 @@
+apiVersion: spark.apache.org/v1
+kind: SparkApplication
+metadata:
+  name: stock-ohlcv-lakehouse
+  namespace: default
+spec:
+  mainClass: vn.stockmarket.OhlcvLakehouse
+  jars: local:///opt/spark/app/stock-lakehouse.jar
+  runtimeVersions:
+    sparkVersion: "3.5.7"
+    scalaVersion: "2.12"
+    jdkVersion: "11"
+  sparkConf:
+    spark.kubernetes.container.image: big-data-capstone/stock-spark-iceberg:0.2.0
+    spark.kubernetes.container.image.pullPolicy: IfNotPresent
+    spark.kubernetes.authenticate.driver.serviceAccountName: spark
+    spark.kubernetes.namespace: default
+    spark.executor.instances: "1"
+    spark.driver.cores: "1"
+    spark.driver.memory: 1g
+    spark.executor.cores: "1"
+    spark.executor.memory: 3g
+    spark.executor.memoryOverhead: 768m
+    spark.sql.files.maxPartitionBytes: "8388608"
+    spark.sql.files.openCostInBytes: "65536"
+    spark.sql.shuffle.partitions: "24"
+    spark.sql.extensions: org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions
+    spark.sql.catalog.stock_lake: org.apache.iceberg.spark.SparkCatalog
+    spark.sql.catalog.stock_lake.type: hadoop
+    spark.sql.catalog.stock_lake.warehouse: s3a://stock-lakehouse/warehouse
+    spark.sql.defaultCatalog: stock_lake
+    spark.kubernetes.driverEnv.MINIO_ENDPOINT: http://stock-minio.default.svc.cluster.local:9000
+    spark.kubernetes.executorEnv.MINIO_ENDPOINT: http://stock-minio.default.svc.cluster.local:9000
+    spark.hadoop.fs.s3a.aws.credentials.provider: org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider
+    spark.hadoop.fs.s3a.path.style.access: "true"
+    spark.hadoop.fs.s3a.connection.ssl.enabled: "false"
+  driverSpec:
+    podTemplateSpec:
+      spec:
+        containers:
+          - name: spark-kubernetes-driver
+            env:
+              - name: MINIO_ACCESS_KEY
+                valueFrom:
+                  secretKeyRef:
+                    name: minio-spark-credentials
+                    key: access-key
+              - name: MINIO_SECRET_KEY
+                valueFrom:
+                  secretKeyRef:
+                    name: minio-spark-credentials
+                    key: secret-key
+              - name: AWS_ACCESS_KEY_ID
+                valueFrom:
+                  secretKeyRef:
+                    name: minio-spark-credentials
+                    key: access-key
+              - name: AWS_SECRET_ACCESS_KEY
+                valueFrom:
+                  secretKeyRef:
+                    name: minio-spark-credentials
+                    key: secret-key
+  executorSpec:
+    podTemplateSpec:
+      spec:
+        containers:
+          - name: spark-kubernetes-executor
+            env:
+              - name: AWS_ACCESS_KEY_ID
+                valueFrom:
+                  secretKeyRef:
+                    name: minio-spark-credentials
+                    key: access-key
+              - name: AWS_SECRET_ACCESS_KEY
+                valueFrom:
+                  secretKeyRef:
+                    name: minio-spark-credentials
+                    key: secret-key
+  applicationTolerations:
+    resourceRetainPolicy: OnFailure
+    ttlAfterStopMillis: 86400000

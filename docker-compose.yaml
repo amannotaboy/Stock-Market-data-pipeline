@@ -1,87 +1,10 @@
 services:
-  hdfs-namenode:
-    build: ./hdfs
-    image: stock-market-hadoop:3.4.3
-    hostname: namenode
-    command: ["hdfs", "namenode"]
-    environment:
-      ENSURE_NAMENODE_DIR: /hadoop/dfs/name/current
-    ports:
-      - "127.0.0.1:9870:9870"
-      - "127.0.0.1:9000:9000"
-    volumes:
-      - hdfs_namenode_data:/hadoop/dfs
-      - ./hdfs-conf/core-site.xml:/opt/hadoop/etc/hadoop/core-site.xml:ro
-      - ./hdfs-conf/hdfs-site.xml:/opt/hadoop/etc/hadoop/hdfs-site.xml:ro
-    healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://localhost:9870/ >/dev/null"]
-      interval: 10s
-      timeout: 5s
-      retries: 20
-      start_period: 30s
-    restart: unless-stopped
-
-  hdfs-datanode-1:
-    build: ./hdfs
-    image: stock-market-hadoop:3.4.3
-    hostname: datanode1.localhost
-    command: ["hdfs", "datanode"]
-    environment:
-      WAITFOR: namenode:9000
-    volumes:
-      - hdfs_datanode_1_data:/hadoop/dfs
-      - ./hdfs-conf/core-site.xml:/opt/hadoop/etc/hadoop/core-site.xml:ro
-      - ./hdfs-conf/hdfs-site.xml:/opt/hadoop/etc/hadoop/hdfs-site.xml:ro
-    networks:
-      default:
-        aliases:
-          - datanode1
-    depends_on:
-      hdfs-namenode:
-        condition: service_healthy
-    healthcheck:
-      test: ["CMD-SHELL", "hdfs dfsadmin -report 2>/dev/null | grep -q 'Live datanodes (2)'" ]
-      interval: 10s
-      timeout: 10s
-      retries: 30
-      start_period: 30s
-    ports:
-      - "127.0.0.1:9864:9864"
-    restart: unless-stopped
-
-  hdfs-datanode-2:
-    build: ./hdfs
-    image: stock-market-hadoop:3.4.3
-    hostname: datanode2.localhost
-    command: ["hdfs", "datanode"]
-    environment:
-      WAITFOR: namenode:9000
-    volumes:
-      - hdfs_datanode_2_data:/hadoop/dfs
-      - ./hdfs-conf/core-site.xml:/opt/hadoop/etc/hadoop/core-site.xml:ro
-      - ./hdfs-conf/hdfs-site-datanode2.xml:/opt/hadoop/etc/hadoop/hdfs-site.xml:ro
-    networks:
-      default:
-        aliases:
-          - datanode2
-    depends_on:
-      hdfs-namenode:
-        condition: service_healthy
-    healthcheck:
-      test: ["CMD-SHELL", "hdfs dfsadmin -report 2>/dev/null | grep -q 'Live datanodes (2)'" ]
-      interval: 10s
-      timeout: 10s
-      retries: 30
-      start_period: 30s
-    ports: 
-      - "127.0.0.1:9865:9865"
-    restart: unless-stopped
-
   airflow:
     build: .
     image: stock-market-airflow:local
     environment:
-      AIRFLOW__CORE__EXECUTOR: SequentialExecutor
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__CORE__PARALLELISM: "2"
       AIRFLOW__CORE__LOAD_EXAMPLES: "False"
       AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:-}
       AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "True"
@@ -106,14 +29,12 @@ services:
       STOCK_STATE_DATABASE_URL: ${STOCK_STATE_DATABASE_URL:?Set STOCK_STATE_DATABASE_URL in .env}
       RAW_STORAGE: minio
       MINIO_ENDPOINT_URL: http://minio:9000
+      MINIO_ENDPOINT: http://minio:9000
       MINIO_BUCKET_RAW: stock-raw
       MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:?Set MINIO_ACCESS_KEY in .env}
       MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:?Set MINIO_SECRET_KEY in .env}
       MINIO_REGION: us-east-1
-      HDFS_WEBHDFS_URL: http://hdfs-namenode:9870
-      HDFS_NAMENODE_RPC: hdfs://namenode:9000
-      HDFS_RAW_ROOT: /raw
-      HDFS_USER: airflow
+      KUBECONFIG: /opt/airflow/kubeconfig
       AIRFLOW_UID: ${AIRFLOW_UID:-50000}
       PYTHONPATH: /opt/airflow/src
     ports:
@@ -121,31 +42,48 @@ services:
     volumes:
       - ./dags:/opt/airflow/dags
       - ./src:/opt/airflow/src:ro
+      - ./scripts:/opt/airflow/scripts:ro
+      - ./data:/opt/airflow/data
       - ./logs:/opt/airflow/logs
-    depends_on:
-      hdfs-namenode:
-        condition: service_healthy
-      hdfs-datanode-1:
-        condition: service_healthy
-      hdfs-datanode-2:
-        condition: service_healthy
-    command: standalone
+      - ./k8s:/opt/airflow/k8s:ro
+      - ./.local/airflow-kubeconfig:/opt/airflow/kubeconfig:ro
+    networks:
+      default: {}
+      k3d: {}
+    command: ["bash", "-c", "rm -f /opt/airflow/airflow-webserver.pid && exec airflow standalone"]
+    restart: unless-stopped
+  dashboard:
+    build: ./web
+    ports:
+      - "127.0.0.1:8501:8501"
+    volumes:
+      - ./data/dashboard:/app/data/dashboard:ro
+      - ./web/dashboard:/app/dashboard:ro
     restart: unless-stopped
   minio:
-    image: quay.io/minio/aistor/minio:RELEASE.2026-09-19T17-05-25Z
+    image: ${MINIO_IMAGE:-quay.io/minio/aistor/minio:RELEASE.2026-09-19T17-05-25Z}
     command: server /data --console-address ":9001"
     environment:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:?Set MINIO_ROOT_USER in .env}
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD in .env}
     ports:
-      - "9100:9000"
+      - "127.0.0.1:9100:9000"
+      - "127.0.0.1:9001:9001"
       - "127.0.0.1:9101:9001"
-    volumes: 
+    volumes:
       - minio_data:/data
+    networks:
+      default: {}
+      k3d:
+        ipv4_address: 172.21.0.7
+        aliases:
+          - stock-minio
     restart: unless-stopped
 
 volumes:
-  hdfs_namenode_data:
-  hdfs_datanode_1_data:
-  hdfs_datanode_2_data:
   minio_data:
+
+networks:
+  k3d:
+    external: true
+    name: k3d-stock-k3d
